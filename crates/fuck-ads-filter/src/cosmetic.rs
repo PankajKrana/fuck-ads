@@ -45,6 +45,8 @@ pub enum CosmeticAction {
     /// A selector that needs the extension to evaluate it in the page
     /// (`:has-text()` and friends). Always site-specific.
     Procedural(Procedural),
+    /// A scoped selector with inert, validated layout declarations.
+    Style(crate::style::StyleRule),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,11 @@ impl CosmeticFilter {
                 .strip_suffix(')')
                 .ok_or(ParseError::Invalid("unterminated +js("))?;
             parse_scriptlet(inner, exception)?
+        } else if let Some(rule) = crate::style::parse(body)? {
+            if domains.include.is_empty() && !exception {
+                return Err(ParseError::Unsupported("generic style cosmetic filter"));
+            }
+            CosmeticAction::Style(rule)
         } else if let Some(rule) = procedural::parse(body)? {
             if domains.include.is_empty() && !exception {
                 // Evaluating a procedural selector means walking the page, so
@@ -350,6 +357,47 @@ pub struct SelectorKey<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_style_subset() {
+        let f = CosmeticFilter::parse(
+            "example.com##.ad:style(display: none !important; visibility: hidden)",
+        )
+        .unwrap();
+        assert_eq!(
+            f.action,
+            CosmeticAction::Style(crate::style::StyleRule {
+                selector: ".ad".into(),
+                declarations: "display:none!important;visibility:hidden".into(),
+            })
+        );
+        let equivalent = CosmeticFilter::parse(
+            "example.com##.ad:style( DISPLAY : NONE!important ; VISIBILITY : HIDDEN; )",
+        )
+        .unwrap();
+        assert_eq!(f.action, equivalent.action);
+        assert!(CosmeticFilter::parse("#@#.ad:style(display:none)").is_ok());
+        for bad in [
+            "##.ad:style(display:none)",
+            "~example.com##.ad:style(display:none)",
+            "example.com##.ad:style(background:url(x))",
+            "example.com##.ad:style(--x:none)",
+            "example.com##.ad:style(display:n\\one)",
+            "example.com##.ad:style(display:/*x*/none)",
+            "example.com##.ad:style(display:none}body{display:none)",
+            "example.com##.ad:style(@import:x)",
+            "example.com##.ad:style(opacity:0)",
+            "example.com##.ad:style()",
+            "example.com##.ad:style(display:var(--x))",
+            "example.com##.ad:style(display:none!important!important)",
+            "example.com##.a\\\\d:style(display:none)",
+            "example.com##.ad:style(display:none; color:red)",
+            "example.com##.ad:has-text(x):style(display:none)",
+            "example.com##.ad:style(display:none) trailing",
+        ] {
+            assert!(CosmeticFilter::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn hide_filters() {
