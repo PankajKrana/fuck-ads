@@ -1,8 +1,9 @@
 # Design proposal: filtering beyond DNS for non-browser apps
 
-**Status: proposal. Nothing here is implemented.** It is written for review
-before any code, because it touches the most sensitive trust decision in the
-project (see "Existing decision" below).
+**Status: Phase 1 (`enforce-dns`) and Phase 2 (`fuck-ads-proxy` / `fuck-ads proxy`)
+are implemented; Phase 3 (scoped TLS interception) remains a gated proposal.**
+It is written for review because Phase 3 touches the most sensitive trust
+decision in the project (see "Existing decision" below).
 
 ## Why this exists
 
