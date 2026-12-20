@@ -108,6 +108,11 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'asset'):
             self.d.build(self.root)
 
+    def test_unexpected_file_not_packaged(self):
+        (self.root / 'browser/common/developer-notes.txt').write_text('fixture data')
+        with self.assertRaisesRegex(ValueError, 'unexpected'):
+            self.d.build(self.root)
+
     def test_symlink_rejected(self):
         (self.root / 'browser/common/leak').symlink_to(self.root / 'Cargo.toml')
         with self.assertRaisesRegex(ValueError, 'symlink'):

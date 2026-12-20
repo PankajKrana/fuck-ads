@@ -29,6 +29,9 @@ resource. It checks the background native-host name, Firefox ID and the ID deriv
 from the Chromium public manifest key against the Rust native-host constants.
 The embedded public key is not a signing credential. Validation does not register
 the host or contact a running service. Symlink and hidden inputs are rejected.
+Only explicitly allowlisted common assets are read and packaged. New extension
+assets require a reviewed allowlist update in `browser/tools/distribution.py`,
+preventing accidental inclusion of unrelated local files.
 A failure occurs before any package outputs are replaced. Existing outputs can be
 stale after a failed build, so never submit them after validation fails.
 

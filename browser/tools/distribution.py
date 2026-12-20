@@ -17,6 +17,10 @@ import zipfile
 TARGETS = ('chromium', 'firefox')
 RESOURCES = ('1x1.gif', '2x2.png', 'analytics.js', 'apstag.js', 'beacon.js',
              'ga.js', 'gpt.js', 'gtm.js', 'noop.css', 'noop.html', 'noop.js', 'noop.txt')
+ASSETS = {'background.js', 'content.js', 'procedural.js', 'popup.html', 'popup.js',
+          'popup.css', 'scriptlets.js', 'debounce.js', 'cosmetic-css.js'}
+ALLOWED = ASSETS | {'resources/' + name for name in RESOURCES} | {
+    f'icons/{size}.png' for size in (16, 32, 48, 128)}
 
 
 def constant(source, name):
@@ -29,6 +33,8 @@ def constant(source, name):
 def validate(root):
     browser = root / 'browser'
     common = browser / 'common'
+    if common.is_symlink():
+        raise ValueError('symlink common input')
     files = {}
     for path in sorted(common.rglob('*')):
         if path.is_symlink():
@@ -37,6 +43,8 @@ def validate(root):
             name = path.relative_to(common).as_posix()
             if any(part.startswith('.') for part in Path(name).parts):
                 raise ValueError('hidden file in package input')
+            if name not in ALLOWED:
+                raise ValueError('unexpected file in package input. Review the explicit asset allowlist.')
             files[name] = path.read_bytes()
     host = (root / 'crates/fuck-ads-platform/src/browser.rs').read_text()
     background = files.get('background.js', b'').decode()
