@@ -11,10 +11,18 @@
 //! private or link-local addresses are refused ([`policy`]); strict request
 //! parsing with size limits ([`request`]); bounded concurrency and idle
 //! timeouts; no URLs or allowed hostnames are ever logged or stored.
+//! Opt-in blocked logs may include best-effort PID and process basename on
+//! Linux/macOS. Attribution is bounded, never authorizes traffic, and adds no
+//! process history to statistics.
+//!
+//! Parser fuzzing (no network): `cd fuzz && cargo +nightly fuzz build proxy_head`,
+//! then `cargo +nightly fuzz run proxy_head -- -max_total_time=10 -max_len=65537`.
+//! Seed inputs are in `fuzz/corpus/proxy_head`.
 //!
 //! The crate knows nothing about how rules are stored: the daemon supplies a
 //! [`ProxyFilter`].
 
+mod attribution;
 pub mod pac;
 pub mod policy;
 pub mod request;
@@ -46,7 +54,8 @@ pub struct ProxyConfig {
     /// Destination ports the proxy will connect to.
     pub ports: Vec<u16>,
     pub max_connections: usize,
-    /// Log each blocked hostname at debug level (never allowed ones).
+    /// Log each blocked hostname at debug level (never allowed ones), with
+    /// bounded best-effort local PID/basename attribution on Linux and macOS.
     pub log_blocked: bool,
     /// Permit loopback/private targets. **Tests only**: the daemon always
     /// sets this to `false`.

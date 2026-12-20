@@ -48,6 +48,22 @@ class DistributionTests(unittest.TestCase):
             self.assertIn('manifest.json', z.namelist())
             self.assertEqual(z.namelist(), sorted(z.namelist()))
 
+    def test_build_preserves_unrelated_signing_outputs(self):
+        sentinel = self.root / 'browser/dist/firefox-signed/reviewed-artifact.txt'
+        sentinel.parent.mkdir(parents=True)
+        sentinel.write_text('fixture only, not a signed artifact')
+        self.d.build(self.root)
+        self.assertEqual(sentinel.read_text(), 'fixture only, not a signed artifact')
+
+    def test_validation_failure_preserves_prior_build(self):
+        self.d.build(self.root)
+        archive = self.root / 'browser/dist/fuck-ads-firefox.zip'
+        original = archive.read_bytes()
+        (self.root / 'browser/common/resources/noop.js').unlink()
+        with self.assertRaisesRegex(ValueError, 'resource'):
+            self.d.build(self.root)
+        self.assertEqual(archive.read_bytes(), original)
+
     def test_missing_asset_rejected_before_output(self):
         (self.root / 'browser/common/content.js').unlink()
         with self.assertRaisesRegex(ValueError, 'asset'):

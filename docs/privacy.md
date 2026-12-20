@@ -48,6 +48,24 @@ It keeps nothing: URLs and allowed hostnames are not logged or stored, and
 only the counts of blocked requests are added to the normal statistics. It
 listens on loopback only.
 
+Only when `privacy.log_blocked = true`, blocked proxy log events may also
+include the local client's PID and process basename. On Linux and macOS this
+is a best-effort lookup of both TCP endpoints using the system `lsof` utility
+(`/usr/bin/lsof` on Linux, `/usr/sbin/lsof` on macOS), without privilege
+escalation. Numeric addresses disable DNS resolution. No process paths or
+command lines are requested or logged, and no process identity is added to
+statistics or retained as application history. Your service log retention
+settings govern the opt-in log events themselves.
+
+Missing utilities, OS permissions, process exits, ambiguous ownership, lookup
+capacity, and timeouts can leave identity unknown. Attribution is diagnostic,
+not authentication, and never changes a filtering decision. At most two
+lookups run concurrently, with no waiting queue, a 300 ms utility deadline,
+a further bounded 100 ms cleanup wait, and a 64 KiB output limit. Timed-out
+or cancelled utilities are killed. No allowed-request attribution or logging
+is performed. The utility may inspect OS process/socket tables within that
+bounded invocation, but the proxy does not scan process directories.
+
 ## Reducing stored data further
 
 ```toml
