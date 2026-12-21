@@ -102,18 +102,116 @@ fn network_condition(f: &NetworkFilter, types: ResourceTypes) -> Option<Value> {
             cond.insert("excludedInitiatorDomains".into(), json!(exclude));
         }
     }
+    if !f.denyallow.is_empty() {
+        cond.insert("excludedRequestDomains".into(), json!(f.denyallow));
+    }
     Some(Value::Object(cond))
 }
 
 /// The DNR action for a blocking filter: plain `block`, or a redirect to a
 /// packaged stub resource for `$redirect` filters.
-fn block_action(f: &NetworkFilter) -> Value {
+fn block_action(engine: &Engine, f: &NetworkFilter) -> Value {
     match f.redirect {
-        Some(file) => json!({
+        Some(file) if !redirect_export_excepted(engine, file) => json!({
             "type": "redirect",
             "redirect": { "extensionPath": format!("/resources/{file}") }
         }),
-        None => json!({ "type": "block" }),
+        _ => json!({ "type": "block" }),
+    }
+}
+
+fn redirect_export_excepted(engine: &Engine, file: &str) -> bool {
+    engine
+        .redirect_filters()
+        .iter()
+        .any(|f| f.exception && f.redirect.is_none_or(|resource| resource == file))
+}
+
+fn export_modifiers(engine: &Engine, sink: &mut RuleSink) {
+    // A directive is exported only when a real, already-exported block
+    // proves its precondition. DNR cannot test "would otherwise be blocked".
+    let mut block_conditions = std::collections::HashMap::<String, u32>::new();
+    let mut host_blocks = std::collections::HashMap::<&str, u32>::new();
+    for rule in sink
+        .rules
+        .iter()
+        .filter(|rule| rule["action"]["type"] == "block")
+    {
+        let priority = rule["priority"].as_u64().expect("generated priority") as u32;
+        block_conditions
+            .entry(rule["condition"].to_string())
+            .and_modify(|value| *value = (*value).max(priority))
+            .or_insert(priority);
+        if let Some(domains) = rule["condition"]["requestDomains"].as_array() {
+            for domain in domains.iter().filter_map(Value::as_str) {
+                host_blocks
+                    .entry(domain)
+                    .and_modify(|value| *value = (*value).max(priority))
+                    .or_insert(priority);
+            }
+        }
+    }
+    let resources: std::collections::HashSet<_> = engine
+        .redirect_filters()
+        .iter()
+        .filter(|f| !f.exception)
+        .filter_map(|f| f.redirect)
+        .collect();
+    let mut redirects = Vec::new();
+    for filter in engine.redirect_filters().iter().filter(|f| !f.exception) {
+        let Some(file) = filter.redirect else {
+            continue;
+        };
+        if redirect_export_excepted(engine, file) || resources.len() > 1 {
+            continue;
+        }
+        let Some(condition) = network_condition(filter, filter.types) else {
+            continue;
+        };
+        let mut base = filter.clone();
+        base.redirect = None;
+        base.redirect_rule = false;
+        let host = base.whole_hostname();
+        let priority = block_conditions
+            .get(&condition.to_string())
+            .copied()
+            .into_iter()
+            .chain(
+                host.into_iter()
+                    .flat_map(crate::domain::suffixes)
+                    .filter_map(|domain| host_blocks.get(domain).copied()),
+            )
+            .max();
+        if let Some(priority) = priority {
+            redirects.push((priority + 1, json!({
+                "type": "redirect", "redirect": { "extensionPath": format!("/resources/{file}") }
+            }), condition));
+        }
+    }
+    for (priority, action, condition) in redirects {
+        sink.push(priority, action, condition);
+    }
+    for filter in engine.csp_filters().iter().filter(|f| !f.exception) {
+        let Some(policy) = filter.csp.as_deref() else {
+            continue;
+        };
+        // CSP-only exceptions cannot be implemented with a DNR allow rule
+        // without also allowing unrelated blocked requests. Skip affected
+        // policies entirely rather than remove the origin's CSP header.
+        if engine.csp_filters().iter().any(|f| {
+            f.exception
+                && f.csp
+                    .as_deref()
+                    .is_some_and(|excepted| excepted.is_empty() || excepted == policy)
+        }) {
+            continue;
+        }
+        if let Some(condition) = network_condition(filter, filter.types) {
+            sink.push(priority::REMOVE_PARAM, json!({
+                "type": "modifyHeaders",
+                "responseHeaders": [{ "header": "content-security-policy", "operation": "append", "value": policy }]
+            }), condition);
+        }
     }
 }
 
@@ -218,7 +316,7 @@ pub fn dnr_rules(engine: &Engine, user: &UserOverrides<'_>, max_rules: usize) ->
             let action = if f.exception {
                 allow.clone()
             } else {
-                block_action(f)
+                block_action(engine, f)
             };
             sink.push(prio, action, cond);
         }
@@ -227,7 +325,7 @@ pub fn dnr_rules(engine: &Engine, user: &UserOverrides<'_>, max_rules: usize) ->
     sink.push_domains(priority::BLOCK, block.clone(), engine.blocked_host_list());
     for f in deferred_blocks {
         if let Some(cond) = network_condition(f, f.types)
-            && !sink.push(priority::BLOCK, block_action(f), cond)
+            && !sink.push(priority::BLOCK, block_action(engine, f), cond)
         {
             break;
         }
@@ -249,6 +347,7 @@ pub fn dnr_rules(engine: &Engine, user: &UserOverrides<'_>, max_rules: usize) ->
             break;
         }
     }
+    export_modifiers(engine, &mut sink);
     sink.rules
 }
 
@@ -308,6 +407,9 @@ fn safari_domains(patterns: &[HostPattern]) -> Option<Vec<String>> {
 }
 
 fn safari_trigger(f: &NetworkFilter) -> Option<Value> {
+    if !f.denyallow.is_empty() {
+        return None;
+    }
     let mut t = serde_json::Map::new();
     t.insert("url-filter".into(), json!(safari_url_filter(f)?));
     if f.match_case {

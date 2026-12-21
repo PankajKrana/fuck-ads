@@ -17,6 +17,7 @@
 //! that could break sites.
 
 pub mod cosmetic;
+mod csp;
 pub mod domain;
 pub mod engine;
 pub mod export;
@@ -25,6 +26,7 @@ pub mod parser;
 pub mod procedural;
 pub mod request;
 pub mod resources;
+pub mod style;
 
 pub use engine::{
     Category, CosmeticResult, Engine, EngineBuilder, HostVerdict, ListIndex, ListInfo, ListStats,

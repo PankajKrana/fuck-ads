@@ -1,0 +1,3 @@
+# Raw HTTP wire bytes include intentional CRLF and malformed encodings.
+* binary
+.gitattributes text diff

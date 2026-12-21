@@ -270,3 +270,68 @@ async fn only_loopback_addresses_can_be_bound() {
     assert!(bind(&["192.168.1.5:0".parse().unwrap()]).await.is_err());
     assert!(bind(&["127.0.0.1:0".parse().unwrap()]).await.is_ok());
 }
+
+#[derive(Clone)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn opt_in_diagnostics_do_not_log_allowed_requests_or_change_blocks() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let writer = LogCapture(log.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (port, seen) = origin(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+    for enabled in [false, true] {
+        log.lock().unwrap().clear();
+        let proxy = start(port, |cfg| cfg.log_blocked = enabled).await;
+        let allowed = request(
+            &proxy,
+            &format!("GET http://127.0.0.1:{port}/allowed-private-marker HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert!(allowed.starts_with("HTTP/1.1 200 OK"));
+        assert!(log.lock().unwrap().is_empty());
+        let blocked = request(
+            &proxy,
+            &format!("CONNECT tracker.ads.test:{port} HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden"));
+        let output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.contains("proxy blocked"), enabled, "{output}");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if enabled
+            && std::path::Path::new(if cfg!(target_os = "macos") {
+                "/usr/sbin/lsof"
+            } else {
+                "/usr/bin/lsof"
+            })
+            .is_file()
+        {
+            assert!(
+                output.contains(&format!("pid={}", std::process::id())),
+                "{output}"
+            );
+            assert!(output.contains("process="), "{output}");
+        }
+        assert!(!output.contains("allowed-private-marker"));
+        assert!(!output.contains("http://"));
+        assert_eq!(proxy.stats.today().blocked, 1);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}

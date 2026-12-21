@@ -17,7 +17,7 @@
 'use strict';
 
 if (typeof importScripts === 'function') {
-  importScripts('scriptlets.js', 'debounce.js'); // Chromium service worker
+  importScripts('scriptlets.js', 'debounce.js', 'cosmetic-css.js'); // Chromium service worker
 }
 
 const api = globalThis.browser ?? globalThis.chrome;
@@ -284,15 +284,8 @@ async function sync(force = false) {
 // Cosmetic filtering
 // ---------------------------------------------------------------------------
 
-const cosmeticCache = new Map(); // hostname -> { selectors, procedural } (the once-per-frame answer)
+const cosmeticCache = new Map(); // hostname -> { selectors, styles, procedural } (the once-per-frame answer)
 const CACHE_MAX = 200;
-const MAX_CSS_SELECTORS = 4000;
-
-function cssFor(selectors) {
-  // One rule per selector: an invalid selector only drops its own rule.
-  return selectors.slice(0, MAX_CSS_SELECTORS).map((s) => `${s}{display:none!important}`).join('\n');
-}
-
 async function cosmetic(sender, msg) {
   const tabId = sender.tab?.id;
   if (tabId === undefined) return {};
@@ -312,7 +305,8 @@ async function cosmetic(sender, msg) {
   } else {
     const resp = await call({ cmd: 'cosmetic', hostname: host, classes, ids, complex: !!msg.complex });
     result = {
-      selectors: resp.data.selectors ?? [],
+      selectors: Array.isArray(resp.data.selectors) ? resp.data.selectors : [],
+      styles: Array.isArray(resp.data.styles) ? resp.data.styles : [],
       procedural: Array.isArray(resp.data.procedural) ? resp.data.procedural : [],
     };
     if (firstRequest) {
@@ -320,10 +314,11 @@ async function cosmetic(sender, msg) {
       cosmeticCache.set(host, result);
     }
   }
-  if (result.selectors.length > 0) {
+  const css = fuckAdsCosmeticCss(result.selectors, result.styles);
+  if (css) {
     await api.scripting.insertCSS({
       target: { tabId, frameIds: [sender.frameId ?? 0] },
-      css: cssFor(result.selectors),
+      css,
       origin: 'USER',
     });
   }

@@ -196,11 +196,16 @@ pub fn rand_id() -> u16 {
     u16::from_ne_bytes(b)
 }
 
-/// Fills `buf` from the OS CSPRNG.
+/// Fills `buf` from the OS CSPRNG without opening `/dev/urandom` per query.
 fn getrandom(buf: &mut [u8]) {
     use std::io::Read;
+    use std::sync::OnceLock;
+
+    static URANDOM: OnceLock<Option<std::fs::File>> = OnceLock::new();
     // /dev/urandom exists on every supported platform (Linux, macOS).
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+    if let Some(mut f) = URANDOM
+        .get_or_init(|| std::fs::File::open("/dev/urandom").ok())
+        .as_ref()
         && f.read_exact(buf).is_ok()
     {
         return;

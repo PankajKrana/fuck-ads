@@ -169,10 +169,24 @@ async fn read_head(client: &mut TcpStream) -> Result<(Head, Vec<u8>), ReadError>
     }
 }
 
-fn record_block(ctx: &Ctx, domain: &str, category: crate::Category) {
+async fn record_block(
+    ctx: &Ctx,
+    domain: &str,
+    category: crate::Category,
+    client: &TcpStream,
+    local: SocketAddr,
+) {
     ctx.stats.record(Outcome::Blocked { domain, category });
     if ctx.cfg.log_blocked {
-        tracing::debug!(domain, "proxy blocked");
+        let identity = match client.peer_addr() {
+            Ok(peer) => crate::attribution::lookup(peer, local).await,
+            Err(_) => None,
+        };
+        if let Some(identity) = identity {
+            tracing::debug!(domain, pid = identity.pid, process = %identity.name, "proxy blocked");
+        } else {
+            tracing::debug!(domain, "proxy blocked");
+        }
     }
 }
 
@@ -232,7 +246,7 @@ async fn handle(mut client: TcpStream, local: SocketAddr, ctx: &Ctx) {
                 return reject(&mut client, "403 Forbidden").await;
             }
             if let Verdict::Block { domain, category } = ctx.filter.check_host(host) {
-                record_block(ctx, &domain, category);
+                record_block(ctx, &domain, category, &client, local).await;
                 return reject(&mut client, "403 Forbidden").await;
             }
             let mut upstream = match connect_upstream(host, *port, ctx).await {
@@ -265,7 +279,7 @@ async fn handle(mut client: TcpStream, local: SocketAddr, ctx: &Ctx) {
                 blocked => blocked,
             };
             if let Verdict::Block { domain, category } = verdict {
-                record_block(ctx, &domain, category);
+                record_block(ctx, &domain, category, &client, local).await;
                 return reject(&mut client, "403 Forbidden").await;
             }
             let mut upstream = match connect_upstream(host, *port, ctx).await {

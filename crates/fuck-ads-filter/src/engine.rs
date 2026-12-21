@@ -85,6 +85,8 @@ impl UrlVerdict {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CosmeticResult {
     pub selectors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<crate::style::StyleRule>,
     /// Procedural filters for the page (`:has-text()` and friends), which the
     /// extension evaluates in the DOM. Only sent with the once-per-frame
     /// request (`include_complex`).
@@ -354,6 +356,14 @@ impl EngineBuilder {
                 engine.cosmetic_exceptions.push(filter);
                 continue;
             }
+            if filter.redirect_rule {
+                engine.redirect_filters.push(filter);
+                continue;
+            }
+            if filter.csp.is_some() {
+                engine.csp_filters.push(filter);
+                continue;
+            }
             if filter.removeparam.is_some() {
                 // Rewrites URLs instead of blocking them; never enters the
                 // blocking indexes or the DNS layer.
@@ -435,6 +445,8 @@ pub struct Engine {
     important_allowed_hosts: HashSet<Box<str>>,
     host_globs: Vec<HostGlob>,
     param_filters: Vec<(NetworkFilter, ListIndex)>,
+    redirect_filters: Vec<NetworkFilter>,
+    csp_filters: Vec<NetworkFilter>,
 
     block: UrlIndex,
     important: UrlIndex,
@@ -454,6 +466,7 @@ pub struct Engine {
     procedural_exceptions: Vec<(Box<str>, DomainConstraint)>,
     generic_hide_exceptions: HashSet<Box<str>>,
     scriptlets: Vec<ScriptletRule>,
+    styles: Vec<(crate::style::StyleRule, DomainConstraint, bool)>,
 }
 
 impl Engine {
@@ -466,6 +479,9 @@ impl Engine {
 
     fn add_cosmetic(&mut self, filter: CosmeticFilter) {
         match filter.action {
+            CosmeticAction::Style(rule) => {
+                self.styles.push((rule, filter.domains, filter.exception));
+            }
             CosmeticAction::Scriptlet { name, args } => self.scriptlets.push(ScriptletRule {
                 include: filter.domains.include,
                 exclude: filter.domains.exclude,
@@ -567,6 +583,9 @@ impl Engine {
             + self.hide_exceptions.len()
             + self.generic_hide_exceptions.len()
             + self.scriptlets.len()
+            + self.styles.len()
+            + self.redirect_filters.len()
+            + self.csp_filters.len()
     }
 
     /// Number of hostnames enforceable at the DNS level.
@@ -732,6 +751,68 @@ impl Engine {
         UrlVerdict::Blocked { rule, list }
     }
 
+    /// A standalone directive can select a packaged resource only after an
+    /// independent blocking decision. Unknown/ambiguous resources are omitted.
+    pub fn redirect_resource(&self, req: &Request) -> Option<&'static str> {
+        if !self.check_request(req).is_blocked() {
+            return None;
+        }
+        let mut selected = None;
+        for filter in self
+            .redirect_filters
+            .iter()
+            .filter(|f| !f.exception && f.matches(req))
+        {
+            let resource = filter.redirect?;
+            let excepted = self.redirect_filters.iter().any(|exception| {
+                exception.exception
+                    && exception.matches(req)
+                    && exception.redirect.is_none_or(|target| target == resource)
+            });
+            if excepted {
+                continue;
+            }
+            if selected.is_some_and(|target| target != resource) {
+                return None;
+            }
+            selected = Some(resource);
+        }
+        selected
+    }
+
+    /// Restrictive policies to append to a document response, after CSP-only
+    /// exceptions. These policies never imply a network blocking verdict.
+    pub fn csp_policies(&self, req: &Request) -> Vec<&str> {
+        let mut policies = Vec::new();
+        for filter in self
+            .csp_filters
+            .iter()
+            .filter(|f| !f.exception && f.matches(req))
+        {
+            let policy = filter.csp.as_deref().expect("CSP filter");
+            let excepted = self.csp_filters.iter().any(|exception| {
+                exception.exception
+                    && exception.matches(req)
+                    && exception
+                        .csp
+                        .as_deref()
+                        .is_some_and(|value| value.is_empty() || value == policy)
+            });
+            if !excepted && !policies.contains(&policy) {
+                policies.push(policy);
+            }
+        }
+        policies
+    }
+
+    pub(crate) fn redirect_filters(&self) -> &[NetworkFilter] {
+        &self.redirect_filters
+    }
+
+    pub(crate) fn csp_filters(&self) -> &[NetworkFilter] {
+        &self.csp_filters
+    }
+
     /// Cosmetic exceptions declared with network syntax for a page.
     fn page_cosmetic_exceptions(&self, hostname: &str) -> (bool, bool) {
         let Some(doc) = Request::new(
@@ -832,9 +913,34 @@ impl Engine {
         };
         CosmeticResult {
             selectors,
+            styles: if include_complex && !specifichide {
+                self.styles_for(hostname)
+            } else {
+                Vec::new()
+            },
             procedural,
             generichide,
         }
+    }
+
+    fn styles_for(&self, hostname: &str) -> Vec<crate::style::StyleRule> {
+        let excepted: HashSet<_> = self
+            .styles
+            .iter()
+            .filter(|(_, domains, exception)| *exception && domains.matches(Some(hostname)))
+            .map(|(rule, _, _)| rule)
+            .collect();
+        let mut seen = HashSet::new();
+        self.styles
+            .iter()
+            .filter(|(rule, domains, exception)| {
+                !exception && domains.matches(Some(hostname)) && !excepted.contains(rule)
+            })
+            .map(|(rule, _, _)| rule)
+            .filter(|rule| seen.insert(*rule))
+            .take(4000)
+            .cloned()
+            .collect()
     }
 
     /// Procedural filters for `hostname`, after exceptions.
@@ -1185,7 +1291,7 @@ m.youtube.com#@#+js(json-prune, adPlacements)
         let s = b.add_list(
             "x",
             Category::Ads,
-            "||ok.example^\n*\n||x^$redirect-rule=noop.js\n! c\n",
+            "||ok.example^\n*\n||x^$redirect-rule=unknown-resource.js\n! c\n",
             ListFormat::Auto,
         );
         assert_eq!(s.network, 1);

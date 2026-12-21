@@ -1,7 +1,7 @@
 //! Network (URL) filters: `||ads.example.com^$third-party,script`.
 
 use crate::ParseError;
-use crate::domain::{DomainConstraint, normalize_hostname};
+use crate::domain::{DomainConstraint, is_same_or_subdomain, normalize_hostname};
 use crate::request::{Request, ResourceType, ResourceTypes};
 use regex::{Regex, RegexBuilder};
 
@@ -66,6 +66,12 @@ pub struct NetworkFilter {
     /// `$redirect=name`: block the request and serve this packaged resource
     /// (file name under `resources/`) instead.
     pub redirect: Option<&'static str>,
+    /// Destination-domain exclusions, independent of the page's `domain=`.
+    pub denyallow: Vec<String>,
+    /// A redirect directive never implies a blocking decision by itself.
+    pub redirect_rule: bool,
+    /// Additional response policy; an empty exception cancels all policies.
+    pub csp: Option<Box<str>>,
 }
 
 /// Size limit for compiled regex filters; keeps hostile lists from consuming
@@ -102,6 +108,9 @@ impl NetworkFilter {
             badfilter: false,
             removeparam: None,
             redirect: None,
+            denyallow: Vec::new(),
+            redirect_rule: false,
+            csp: None,
         };
 
         if let Some(options) = options_part {
@@ -158,12 +167,33 @@ impl NetworkFilter {
     }
 
     fn finish(self) -> Result<Self, ParseError> {
+        if !self.denyallow.is_empty() && self.domains.is_none() {
+            return Err(ParseError::Invalid("denyallow requires domain scope"));
+        }
+        let actions = usize::from(self.removeparam.is_some())
+            + usize::from(self.redirect.is_some() || self.redirect_rule)
+            + usize::from(self.csp.is_some());
+        if actions > 1 || (actions > 0 && self.cosmetic.any()) {
+            return Err(ParseError::Unsupported("mixed filter actions"));
+        }
+        if self.csp.is_some()
+            && (self.important
+                || self.party.is_some()
+                || self.domains.is_some()
+                || !self.denyallow.is_empty())
+        {
+            return Err(ParseError::Unsupported(
+                "CSP context outside supported subset",
+            ));
+        }
         let matches_everything = self.regex.is_none() && self.pattern.is_empty();
         if matches_everything
             && !self.exception
             && self.domains.is_none()
             && !self.badfilter
             && self.removeparam.is_none()
+            && self.csp.is_none()
+            && !self.redirect_rule
         {
             // A bare `*` (optionally with type/party options) would block
             // broad swaths of the web; refuse it rather than trust the list.
@@ -228,17 +258,54 @@ impl NetworkFilter {
                     }
                     cosmetic_only = false;
                 }
+                ("denyallow", Some(v), false) if self.denyallow.is_empty() => {
+                    self.denyallow = v
+                        .split('|')
+                        .map(|host| {
+                            normalize_hostname(host)
+                                .filter(|_| !host.starts_with('~'))
+                                .ok_or(ParseError::Invalid("invalid denyallow hostname"))
+                        })
+                        .collect::<Result<_, _>>()?;
+                    cosmetic_only = false;
+                }
+                ("csp", Some(v), false) if self.csp.is_none() => {
+                    self.csp = Some(crate::csp::validate(v)?.into());
+                    cosmetic_only = false;
+                }
+                ("csp", None, false) if self.exception && self.csp.is_none() => {
+                    self.csp = Some("".into());
+                    cosmetic_only = false;
+                }
                 ("removeparam" | "queryprune", Some(v), false)
-                    if !self.exception && valid_param_name(v) =>
+                    if !self.exception && self.removeparam.is_none() && valid_param_name(v) =>
                 {
                     self.removeparam = Some(v.into());
                     cosmetic_only = false;
                 }
-                ("redirect", Some(v), false) if !self.exception => {
+                ("redirect", Some(v), false)
+                    if !self.exception && self.redirect.is_none() && !self.redirect_rule =>
+                {
                     self.redirect = Some(
                         crate::resources::lookup(v)
                             .ok_or(ParseError::Unsupported("unknown redirect resource"))?,
                     );
+                    cosmetic_only = false;
+                }
+                ("redirect-rule", Some(v), false)
+                    if !self.redirect_rule && self.redirect.is_none() =>
+                {
+                    self.redirect_rule = true;
+                    self.redirect = Some(
+                        crate::resources::lookup(v)
+                            .ok_or(ParseError::Unsupported("unknown redirect resource"))?,
+                    );
+                    cosmetic_only = false;
+                }
+                ("redirect-rule", None, false)
+                    if self.exception && !self.redirect_rule && self.redirect.is_none() =>
+                {
+                    self.redirect_rule = true;
                     cosmetic_only = false;
                 }
                 ("match-case", None, false) => self.match_case = true,
@@ -265,6 +332,14 @@ impl NetworkFilter {
             }
         }
 
+        if self.csp.is_some() {
+            if include_types != ResourceTypes::NONE || exclude_types != ResourceTypes::NONE {
+                return Err(ParseError::Unsupported("CSP resource-type restriction"));
+            }
+            self.types =
+                ResourceTypes(ResourceType::Document.bit() | ResourceType::Subdocument.bit());
+            self.explicit_types = true;
+        }
         if self.removeparam.is_some() && include_types == ResourceTypes::NONE {
             // Tracking parameters mostly ride on navigations, so unlike
             // blocking filters the default includes `document`.
@@ -300,6 +375,9 @@ impl NetworkFilter {
             || self.badfilter
             || self.removeparam.is_some()
             || self.redirect.is_some()
+            || self.redirect_rule
+            || self.csp.is_some()
+            || !self.denyallow.is_empty()
         {
             return None;
         }
@@ -341,6 +419,9 @@ impl NetworkFilter {
             || self.badfilter
             || self.removeparam.is_some()
             || self.redirect.is_some()
+            || self.redirect_rule
+            || self.csp.is_some()
+            || !self.denyallow.is_empty()
         {
             return None;
         }
@@ -381,6 +462,13 @@ impl NetworkFilter {
 
     /// Checks resource type, party and domain options.
     pub fn matches_options(&self, req: &Request) -> bool {
+        if self
+            .denyallow
+            .iter()
+            .any(|domain| is_same_or_subdomain(&req.hostname, domain))
+        {
+            return false;
+        }
         if !self.types.contains(req.resource_type) {
             return false;
         }
@@ -723,14 +811,14 @@ mod tests {
             Err(ParseError::Unsupported(_))
         ));
         assert!(matches!(
-            NetworkFilter::parse("||x.com^$redirect-rule=noop.js"),
+            NetworkFilter::parse("||x.com^$redirect-rule=unknown-resource.js"),
             Err(ParseError::Unsupported(_))
         ));
         assert!(matches!(
             NetworkFilter::parse("@@||x.com^$redirect=noop.js"),
             Err(ParseError::Unsupported(_))
         ));
-        assert!(NetworkFilter::parse("||x.com^$csp=script-src 'none'").is_err());
+        assert!(NetworkFilter::parse("||x.com^$csp=report-uri https://tracker.example").is_err());
         assert!(NetworkFilter::parse("/[/").is_err());
     }
 
