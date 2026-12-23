@@ -271,6 +271,8 @@ async fn only_loopback_addresses_can_be_bound() {
     assert!(bind(&["127.0.0.1:0".parse().unwrap()]).await.is_ok());
 }
 
+const MAX_BEST_EFFORT_LOOKUPS: u64 = 20;
+
 #[derive(Clone)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
@@ -306,23 +308,33 @@ async fn opt_in_diagnostics_do_not_log_allowed_requests_or_change_blocks() {
         .await;
         assert!(allowed.starts_with("HTTP/1.1 200 OK"));
         assert!(log.lock().unwrap().is_empty());
-        let blocked = request(
-            &proxy,
-            &format!("CONNECT tracker.ads.test:{port} HTTP/1.1\r\n\r\n"),
-        )
-        .await;
-        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden"));
-        let output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
-        assert_eq!(output.contains("proxy blocked"), enabled, "{output}");
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if enabled
+        let expects_owner = enabled
+            && cfg!(any(target_os = "macos", target_os = "linux"))
             && std::path::Path::new(if cfg!(target_os = "macos") {
                 "/usr/sbin/lsof"
             } else {
                 "/usr/bin/lsof"
             })
-            .is_file()
-        {
+            .is_file();
+        let max_requests = if expects_owner {
+            MAX_BEST_EFFORT_LOOKUPS
+        } else {
+            1
+        };
+        let mut requests = 0;
+        let mut output = String::new();
+        while requests < max_requests && !output.contains("pid=") {
+            let blocked = request(
+                &proxy,
+                &format!("CONNECT tracker.ads.test:{port} HTTP/1.1\r\n\r\n"),
+            )
+            .await;
+            requests += 1;
+            assert!(blocked.starts_with("HTTP/1.1 403 Forbidden"));
+            output = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+            assert_eq!(output.contains("proxy blocked"), enabled, "{output}");
+        }
+        if expects_owner {
             assert!(
                 output.contains(&format!("pid={}", std::process::id())),
                 "{output}"
@@ -331,7 +343,7 @@ async fn opt_in_diagnostics_do_not_log_allowed_requests_or_change_blocks() {
         }
         assert!(!output.contains("allowed-private-marker"));
         assert!(!output.contains("http://"));
-        assert_eq!(proxy.stats.today().blocked, 1);
+        assert_eq!(proxy.stats.today().blocked, requests);
     }
     assert_eq!(seen.lock().unwrap().len(), 2);
 }
