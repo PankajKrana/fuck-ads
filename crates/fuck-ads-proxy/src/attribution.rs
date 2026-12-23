@@ -142,8 +142,11 @@ fn parse_output(
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // A child process started by another test can briefly hold this test's sockets.
+    #[cfg(unix)]
     static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    const MAX_BEST_EFFORT_LOOKUPS: usize = 20;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
@@ -244,6 +247,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn slow_utility_is_killed_without_stalling_executor() {
+        let _test_guard = LIVE_TEST_LOCK.lock().await;
         let mut command = tokio::process::Command::new("/bin/sleep");
         command.arg("10");
         let start = std::time::Instant::now();
@@ -255,6 +259,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn oversized_output_is_unknown() {
+        let _test_guard = LIVE_TEST_LOCK.lock().await;
         let mut command = tokio::process::Command::new("/usr/bin/yes");
         command.arg("x");
         assert!(
@@ -283,9 +288,14 @@ mod tests {
             .await
             .unwrap();
         let (_accepted, _) = listener.accept().await.unwrap();
-        let identity = lookup(client.local_addr().unwrap(), client.peer_addr().unwrap())
-            .await
-            .unwrap();
+        let mut identity = None;
+        for _ in 0..MAX_BEST_EFFORT_LOOKUPS {
+            identity = lookup(client.local_addr().unwrap(), client.peer_addr().unwrap()).await;
+            if identity.is_some() {
+                break;
+            }
+        }
+        let identity = identity.unwrap();
         assert_eq!(identity.pid, std::process::id());
         assert!(!identity.name.is_empty());
         assert!(!identity.name.contains('/'));
